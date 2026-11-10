@@ -368,9 +368,22 @@
     return out;
   }
 
-  function gmFireMeta(eventName, customData, userData) {
+  // Meta Test Events: `?meta_test=TEST1234` on any page (remembered for the session) sends the
+  // CAPI twin of every event to Events Manager > Test Events instead of production stats.
+  // Only Meta's own TESTnnnn shape is forwarded; the server checks it again.
+  function gmMetaTestCode() {
+    try {
+      var fromUrl = new URLSearchParams(window.location.search).get("meta_test") || "";
+      if (/^TEST\d{3,10}$/.test(fromUrl)) sessionStorage.setItem("gm_meta_test_code", fromUrl);
+      var c = sessionStorage.getItem("gm_meta_test_code") || "";
+      return /^TEST\d{3,10}$/.test(c) ? c : "";
+    } catch (e) { return ""; }
+  }
+  // `eventId` is optional: Lead passes the lead id the backend returned (`lead-<id>`), so the
+  // conversion is tied to a row in our database; everything else gets a fresh uuid.
+  function gmFireMeta(eventName, customData, userData, eventId) {
     if (!gmMetaConsentOk()) return null;
-    var eventId = gmUuid();
+    eventId = eventId || gmUuid();
     // The Pixel fires synchronously: the beacon must not wait on a promise, and
     // the event_id is already decided, so dedup is unaffected by the async part.
     try { if (typeof window.fbq === "function") window.fbq("track", eventName, customData || {}, { eventID: eventId }); } catch (e) {}
@@ -378,19 +391,41 @@
       // Explicit userData wins over the remembered contact - on Lead it holds the
       // values actually submitted, which are fresher than anything stashed.
       var ud = Object.assign({}, gmKnownContact(), userData || {}, gmGetFbCookies());
+      var testCode = gmMetaTestCode();
       // The hash resolves in well under a millisecond; keepalive means the request
       // still completes if the page navigates immediately after.
       gmExternalId().then(function (ext) {
         if (ext) ud.externalId = ext;
+        var body = { eventName: eventName, eventId: eventId, eventSourceUrl: window.location.href, userData: ud, customData: customData || {} };
+        if (testCode) body.testEventCode = testCode;
         fetch(GM_META_CAPI_ENDPOINT, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ eventName: eventName, eventId: eventId, eventSourceUrl: window.location.href, userData: ud, customData: customData || {} }),
+          body: JSON.stringify(body),
           keepalive: true,
         }).catch(function () {});
       });
     } catch (e) {}
     return eventId;
+  }
+  // InitiateCheckout = the visitor started the quote form. Once per session, on the first
+  // interaction with any quote form (same moment as form_start), with whatever contact is
+  // already known. It used to fire on the submit click, a few hundred ms before Lead, which
+  // made the two counts identical and the funnel step meaningless. The submit handlers still
+  // call this as a fallback (autofill-and-submit without a focus event), so no session loses it.
+  function gmFireInitiateCheckoutOnce(form) {
+    try { if (sessionStorage.getItem("gm_ic_fired")) return; sessionStorage.setItem("gm_ic_fired", "1"); } catch (e) {}
+    var ud = gmKnownContact();
+    try {
+      var fromEl = form && form.querySelector('[name="move_from"]');
+      var fromV = (fromEl && fromEl.value || "").trim();
+      if (fromV) {
+        var loc = gmParseLoc(fromV);
+        ud.city = loc.city; ud.state = loc.state;
+        ud.zip = gmOriginZip(fromEl.id, fromV) || loc.zip;
+      }
+    } catch (e) {}
+    gmFireMeta("InitiateCheckout", { content_name: "Quote Request", content_category: "quote_form" }, ud);
   }
   // Run on load: capture fbclid, and fire ViewContent on any page that hosts a quote form.
   gmCaptureFbclid();
@@ -504,6 +539,9 @@
             .then((response) => { if (!response.ok) { throw new Error("Request failed with status " + response.status); } return response.json().catch(() => ({})); })
             .then((result) => {
               if (result && result.success === false) { throw new Error(result.message || "Send failed"); }
+              // The backend returns the ids of what it saved. Every ad conversion below is
+              // keyed on them; without a saved lead there is nothing to report as one.
+              var leadId = result && (result.leadId || result.requestId) ? String(result.leadId || result.requestId) : "";
               // Enhanced Conversions for web: user_data must be set BEFORE generate_lead and the
               // Ads conversions fire (gtag hashes it). Phone as E.164.
               if (typeof window.gtag === "function") {
@@ -528,9 +566,12 @@
                 // Request quote (1) conversion — fires on successful quote submit.
                 window.gtag("event", "conversion", { send_to: "AW-18301808532/tyknCISIsN8cEJTf_ZZE" });
               }
-              // Meta Lead — browser Pixel + server CAPI (shared event_id), fired only on
-              // confirmed backend success (the quote is persisted).
-              try {
+              // Meta Lead — browser Pixel + server CAPI (shared event_id), fired only when the
+              // backend confirmed a SAVED lead; the event_id IS the lead id (`lead-<id>`), so
+              // Events Manager, the CRM and the CAPI log all name the same record.
+              if (!leadId) {
+                try { console.warn("[getmoved] lead saved without an id - Meta Lead not fired"); } catch (e) {}
+              } else try {
                 var _mLoc = gmParseLoc(payload.moveFrom);
                 var _oState = (_mLoc.state || "").toLowerCase();
                 var _dState = (gmParseLoc(payload.moveTo).state || "").toLowerCase();
@@ -543,7 +584,7 @@
                   city: _mLoc.city, state: _mLoc.state,
                   // Google's postal_code when we have it, the parsed text otherwise.
                   zip: gmOriginZip("qq1-from", payload.moveFrom) || _mLoc.zip
-                });
+                }, "lead-" + leadId);
               } catch (e) {}
               if (ui.form) ui.form.reset();
               // The TEST AI inventory is now attached to the created Request — clear the handoff.
@@ -587,6 +628,7 @@
 
     // form_start (+ begin_quote for the existing dashboard): once per session on first focus.
     quoteForm.addEventListener("focusin", function () {
+      gmFireInitiateCheckoutOnce(quoteForm);
       try { if (sessionStorage.getItem("gm_form_start")) return; sessionStorage.setItem("gm_form_start", "1"); } catch (e) {}
       gmTrack("begin_quote", { source: "landing" });
       gmTrack("form_start", { source: "landing" });
@@ -651,6 +693,7 @@
       }
 
       gmTrack("form_step_complete", { source: "landing", step: 1, name: "essentials" });
+      gmFireInitiateCheckoutOnce(quoteForm); // fallback only: normally already fired on first focus
 
       const data = new FormData(quoteForm);
       const payload = {
@@ -823,10 +866,13 @@
     // The flag still gates the extras added with that pass: early partial on
     // email blur, inline blur validation, and form_start on first focus.
     // HARD CONSTRAINT: no ad pixel moves — Meta Lead + CAPI, gtag conversions,
-    // Reddit Lead and Nextdoor LEAD stay exclusively on the step-2 final submit;
-    // InitiateCheckout stays on the step-1 submit below.
+    // Reddit Lead and Nextdoor LEAD stay exclusively on the confirmed-saved submit;
+    // InitiateCheckout fires once per session on the first interaction with the form.
     var progressive = step1Form.getAttribute("data-progressive") === "1";
     var qq1FromEl = step1Form.querySelector('[name="move_from"]');
+
+    // Meta InitiateCheckout: first interaction with the form, every page (not only progressive).
+    step1Form.addEventListener("focusin", function () { gmFireInitiateCheckoutOnce(step1Form); });
 
     if (progressive && qq1FromEl) {
       // form_start: first interaction with any field, once per session.
@@ -955,17 +1001,11 @@
       } catch (e) {}
       gmTrack("form_step_complete", { source: "landing", step: 1, name: "quote" });
 
-      // Meta InitiateCheckout, kept as the "committed to the form" signal. It now
-      // fires moments before Lead rather than on a separate page; Lead itself
-      // still fires only on confirmed backend success, inside gmCompleteQuote.
-      var _icLoc = gmParseLoc(fromV);
-      _icLoc.zip = gmOriginZip("qq1-from", fromV) || _icLoc.zip;
-      // email and phone are already in hand at this point - they are required
-      // fields above - so this event goes up fully matched rather than relying
-      // on what blur happened to stash.
-      _icLoc.email = email1V;
-      _icLoc.phone = phone1E164;
-      gmFireMeta("InitiateCheckout", { content_name: "Quote Request", content_category: "quote_form" }, _icLoc);
+      // Meta InitiateCheckout normally fired on the first focus (gmFireInitiateCheckoutOnce);
+      // this is the fallback for a session that reached submit without one. Lead itself
+      // fires only on a confirmed SAVED lead, inside gmCompleteQuote.
+      try { sessionStorage.setItem("gm_qq_email", email1V); sessionStorage.setItem("gm_qq_phone", phone1E164); } catch (e) {}
+      gmFireInitiateCheckoutOnce(step1Form);
       if (window.oaiq) {
         oaiq("measure", "checkout_started", { type: "contents" });
       }
