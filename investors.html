@@ -392,7 +392,7 @@ INVESTOR SECTIONS IN ORDER
                         <img src="assets/img/team/bojan.jpg" alt="Bojan Djakovic" class="gm-team-photo-sm mx-auto" width="110" height="110" loading="lazy">
                         <h4 class="fs-20 font-secondary uppercase gray3 mt-20 mb-5">Bojan Djakovic</h4>
                         <p class="fs-14 uppercase mb-10" style="color:#00A76F;letter-spacing:.06em;">Founder and CEO</p>
-                        <p class="fs-14 gray6 lh-24">Previously CTO at Fuel Me, taking it from the initial idea to a company that later raised a Series A of over $18M (Bessemer Venture Partners, Pritzker Private Capital, Tribeca Venture Partners, Interplay, FJ Labs, HPA). 28 years of professional experience and a Master of Applied Studies in Applied Computing.</p>
+                        <p class="fs-14 gray6 lh-24">As CTO in a previous role, he took a company from initial idea to a Series A of over $18M, backed by investors including Bessemer Venture Partners, Pritzker Private Capital, Tribeca Venture Partners, Interplay, FJ Labs and HPA. 28 years of professional experience and a Master of Applied Studies in Applied Computing.</p>
                         <p class="mt-10"><a href="https://www.linkedin.com/in/bojan-djakovic-7a0b421" target="_blank" rel="noopener noreferrer" class="colored fs-14" onclick="gmInvTrack('investor_contact_click')">LinkedIn</a></p>
                     </div>
                 </div>
@@ -466,6 +466,10 @@ INVESTOR SECTIONS IN ORDER
                 <div class="col-lg-6 col-12 ml-auto mt-30">
                     <div class="gm-inv-card">
                         <form class="gm-inv-form" onsubmit="return gmInvDeck(event)">
+                            <!-- Honeypot: off-screen, real people never fill it; bots do. -->
+                            <div style="position:absolute;left:-5000px;" aria-hidden="true">
+                                <label>Company website <input type="text" name="hp" tabindex="-1" autocomplete="off"></label>
+                            </div>
                             <label for="gm-inv-name">Name</label>
                             <input type="text" id="gm-inv-name" name="name" required>
                             <label for="gm-inv-email">Work email</label>
@@ -482,6 +486,7 @@ INVESTOR SECTIONS IN ORDER
                             <label for="gm-inv-message">Message (optional)</label>
                             <textarea id="gm-inv-message" name="message"></textarea>
                             <button type="submit" class="btn-md bg-colored white font-secondary uppercase fs-16 slow mt-20 border-0">Request the deck</button>
+                            <p class="gm-inv-privacy" id="gm-inv-status" role="status" aria-live="polite"></p>
                             <p class="gm-inv-privacy">We use your details only to respond to your request. See our <a href="privacy.html" class="colored">privacy policy</a>.</p>
                         </form>
                     </div>
@@ -543,21 +548,33 @@ INVESTOR SECTIONS IN ORDER
         }
         function gmInvDeck(ev) {
             ev.preventDefault();
-            try {
-                var f = ev.target;
-                var name = (f.name && f.name.value || '').trim();
-                var email = (f.email && f.email.value || '').trim();
-                var org = (f.org && f.org.value || '').trim();
-                var role = (f.role && f.role.value || '').trim();
-                var message = (f.message && f.message.value || '').trim();
-                // GA: role + organization only. The email address is never sent to analytics.
-                gmInvTrack('investor_deck_request', { role: role, organization: org });
-                var body = 'Name: ' + name + '\nWork email: ' + email + '\nOrganization: ' + org +
-                           '\nRole: ' + role + '\n\n' + message;
-                window.location.href = 'mailto:djakovic@getmoved.app?subject=' +
-                    encodeURIComponent('Investor deck request — GetMoved') +
-                    '&body=' + encodeURIComponent(body);
-            } catch (e) {}
+            var f = ev.target;
+            var get = function (n) { return (f[n] && f[n].value || '').trim(); };
+            var status = document.getElementById('gm-inv-status');
+            var btn = f.querySelector('button[type="submit"]');
+            var name = get('name'), email = get('email'), org = get('org'), role = get('role'), message = get('message');
+            // GA: role + organization only. The email address is never sent to analytics.
+            gmInvTrack('investor_deck_request', { role: role, organization: org });
+            if (status) { status.textContent = ''; status.style.color = ''; }
+            if (btn && !btn.getAttribute('data-label')) { btn.setAttribute('data-label', btn.textContent); }
+            if (btn) { btn.disabled = true; btn.textContent = 'Sending…'; }
+            fetch('https://portal.getmoved.app/api/v1/email/investor-deck', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ name: name, email: email, organization: org, role: role, message: message, hp: get('hp') })
+            })
+            .then(function (r) { return r.json().catch(function () { return {}; }); })
+            .then(function (res) {
+                if (res && res.success === false) { throw new Error(res.error || 'Request failed'); }
+                if (status) { status.style.color = '#00A76F'; status.textContent = 'Thank you. Your request has been sent and we will be in touch.'; }
+                f.reset();
+            })
+            .catch(function () {
+                if (status) { status.style.color = '#c0392b'; status.innerHTML = 'We could not send your request. Please email <a href="mailto:djakovic@getmoved.app" class="colored">djakovic@getmoved.app</a> directly.'; }
+            })
+            .then(function () {
+                if (btn) { btn.disabled = false; btn.textContent = btn.getAttribute('data-label') || 'Request the deck'; }
+            });
             return false;
         }
     </script>
