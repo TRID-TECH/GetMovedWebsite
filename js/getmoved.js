@@ -381,12 +381,15 @@
   }
   // `eventId` is optional: Lead passes the lead id the backend returned (`lead-<id>`), so the
   // conversion is tied to a row in our database; everything else gets a fresh uuid.
-  function gmFireMeta(eventName, customData, userData, eventId) {
+  // `pixelOnly`: fire the browser Pixel but no CAPI relay - used by Lead, whose server event the
+  // backend sends itself when it saves the lead (same event_id, so Meta dedupes the pair).
+  function gmFireMeta(eventName, customData, userData, eventId, pixelOnly) {
     if (!gmMetaConsentOk()) return null;
     eventId = eventId || gmUuid();
     // The Pixel fires synchronously: the beacon must not wait on a promise, and
     // the event_id is already decided, so dedup is unaffected by the async part.
     try { if (typeof window.fbq === "function") window.fbq("track", eventName, customData || {}, { eventID: eventId }); } catch (e) {}
+    if (pixelOnly) return eventId;
     try {
       // Explicit userData wins over the remembered contact - on Lead it holds the
       // values actually submitted, which are fresher than anything stashed.
@@ -530,6 +533,21 @@
           if (ui.submit) { ui.submit.disabled = true; ui.submit.textContent = "Sending..."; }
           ui.status("", false);
       
+          // Server-side Meta Lead: the backend sends it the moment the lead is saved (event_id
+          // lead-<id>), so it needs what only the page knows - the Places ZIP/state, the page URL
+          // and a Meta Test Events code when one is active. Not sent when cookies were declined.
+          if (gmMetaConsentOk()) {
+            try {
+              var _locM = gmParseLoc(payload.moveFrom);
+              payload.meta_loc = { city: _locM.city, state: _locM.state, zip: gmOriginZip("qq1-from", payload.moveFrom) || _locM.zip };
+            } catch (e) {}
+            payload.page_url = window.location.href;
+            var _mt = gmMetaTestCode();
+            if (_mt) payload.meta_test_code = _mt;
+          } else {
+            payload.meta_opt_out = true;
+          }
+
           // external_id: the same hash the Pixel and CAPI use, so BookedJob joins to this visitor.
           gmExternalId().catch(function () { return null; })
             .then(function (ext) {
@@ -566,9 +584,9 @@
                 // Request quote (1) conversion — fires on successful quote submit.
                 window.gtag("event", "conversion", { send_to: "AW-18301808532/tyknCISIsN8cEJTf_ZZE" });
               }
-              // Meta Lead — browser Pixel + server CAPI (shared event_id), fired only when the
-              // backend confirmed a SAVED lead; the event_id IS the lead id (`lead-<id>`), so
-              // Events Manager, the CRM and the CAPI log all name the same record.
+              // Meta Lead — browser Pixel here, server CAPI from the backend (sendQuickQuote), both
+              // with event_id = `lead-<id>`, fired only for a SAVED lead, so Events Manager, the CRM
+              // and the CAPI log all name the same record.
               if (!leadId) {
                 try { console.warn("[getmoved] lead saved without an id - Meta Lead not fired"); } catch (e) {}
               } else try {
@@ -584,7 +602,7 @@
                   city: _mLoc.city, state: _mLoc.state,
                   // Google's postal_code when we have it, the parsed text otherwise.
                   zip: gmOriginZip("qq1-from", payload.moveFrom) || _mLoc.zip
-                }, "lead-" + leadId);
+                }, "lead-" + leadId, true); // Pixel only: the backend already sent the server Lead
               } catch (e) {}
               if (ui.form) ui.form.reset();
               // The TEST AI inventory is now attached to the created Request — clear the handoff.
